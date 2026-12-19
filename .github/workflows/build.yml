@@ -1,0 +1,186 @@
+name: Build FlashDrop APK
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - name: Generate Project
+        run: |
+          mkdir -p app/src/main/java/com/flashdrop/app app/src/main/res/xml
+          printf 'pluginManagement{repositories{google();mavenCentral();gradlePluginPortal()}}\ndependencyResolutionManagement{repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS);repositories{google();mavenCentral()}}\nrootProject.name="FlashDrop"\ninclude(":app")\n' > settings.gradle.kts
+          printf 'plugins{id("com.android.application") version "8.2.2" apply false;id("org.jetbrains.kotlin.android") version "1.9.22" apply false}\n' > build.gradle.kts
+          printf 'plugins{id("com.android.application");id("org.jetbrains.kotlin.android")}\nandroid{namespace="com.flashdrop.app";compileSdk=34;defaultConfig{applicationId="com.flashdrop.app";minSdk=26;targetSdk=34;versionCode=1;versionName="1.0"};compileOptions{sourceCompatibility=JavaVersion.VERSION_17;targetCompatibility=JavaVersion.VERSION_17};kotlinOptions{jvmTarget="17"}}\ndependencies{implementation("androidx.core:core-ktx:1.12.0");implementation("androidx.appcompat:appcompat:1.6.1");implementation("com.google.android.material:material:1.11.0");implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3");implementation("com.journeyapps:zxing-android-embedded:4.3.0")}\n' > app/build.gradle.kts
+          printf '<?xml version="1.0" encoding="utf-8"?><paths><cache-path name="shared_apks" path="." /><external-path name="external_files" path="." /></paths>\n' > app/src/main/res/xml/file_paths.xml
+          printf '<?xml version="1.0" encoding="utf-8"?><manifest xmlns:android="http://android.com"><uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/><uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/><uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/><uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/><uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/><uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/><uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation"/><uses-permission android:name="android.permission.CAMERA"/><uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/><uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/><application android:allowBackup="true" android:label="FlashDrop" android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar"><activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity><provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.provider" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths"/></provider></application></manifest>\n' > app/src/main/AndroidManifest.xml
+          python3 -c '
+          code = """package com.flashdrop.app
+          import android.Manifest
+          import android.app.AlertDialog
+          import android.content.*
+          import android.content.pm.*
+          import android.graphics.*
+          import android.location.LocationManager
+          import android.net.*
+          import android.net.wifi.*
+          import android.os.*
+          import android.provider.Settings
+          import android.view.*
+          import android.widget.*
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.*
+          import com.google.zxing.BarcodeFormat
+          import com.journeyapps.barcodescanner.*
+          import kotlinx.coroutines.*
+          import java.io.*
+          import java.net.*
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var statusText: TextView
+              private lateinit var progressBar: ProgressBar
+              private lateinit var qrImageView: ImageView
+              private lateinit var appListView: ListView
+              private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+              private var serverSocket: ServerSocket? = null
+              private var selectedApkFile: File? = null
+              private var selectedAppName: String = "app.apk"
+              private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+              private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { checkAll() }
+              private val qrLauncher = registerForActivityResult(ScanContract()) { res -> if (res.contents != null) connectAndSend(res.contents) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#121212")); setPadding(48, 64, 48, 48); gravity = Gravity.CENTER_HORIZONTAL }
+                  val title = TextView(this).apply { text = "FlashDrop"; textSize = 30f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD }
+                  statusText = TextView(this).apply { text = "Готов к передаче"; textSize = 15f; setTextColor(Color.LTGRAY); gravity = Gravity.CENTER; setPadding(0, 16, 0, 32) }
+                  progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { layoutParams = LinearLayout.LayoutParams(-1, 24).apply { setMargins(0, 0, 0, 24) }; max = 100; visibility = View.GONE }
+                  val btnRecv = Button(this).apply { text = "ПОЛУЧИТЬ (QR)"; textSize = 17f; setBackgroundColor(Color.parseColor("#00C853")); setTextColor(Color.WHITE); layoutParams = LinearLayout.LayoutParams(-1, 150).apply { setMargins(0, 0, 0, 20) }; setOnClickListener { startReceive() } }
+                  val btnSend = Button(this).apply { text = "ОТПРАВИТЬ ИГРУ"; textSize = 17f; setBackgroundColor(Color.parseColor("#2979FF")); setTextColor(Color.WHITE); layoutParams = LinearLayout.LayoutParams(-1, 150).apply { setMargins(0, 0, 0, 20) }; setOnClickListener { showApps() } }
+                  qrImageView = ImageView(this).apply { layoutParams = LinearLayout.LayoutParams(620, 620); visibility = View.GONE }
+                  appListView = ListView(this).apply { layoutParams = LinearLayout.LayoutParams(-1, -1); visibility = View.GONE }
+                  root.addView(title); root.addView(statusText); root.addView(progressBar); root.addView(btnRecv); root.addView(btnSend); root.addView(qrImageView); root.addView(appListView)
+                  setContentView(root)
+              }
+
+              override fun onResume() { super.onResume(); checkAll() }
+
+              private fun checkAll(): Boolean {
+                  val perms = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                  if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                  val miss = perms.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+                  if (miss.isNotEmpty()) { permLauncher.launch(miss.toTypedArray()); return false }
+                  val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                  if (!wm.isWifiEnabled) { blockDialog("Включи Wi-Fi", "Включи тумблер Wi-Fi.") { startActivity(Intent(if (Build.VERSION.SDK_INT >= 29) Settings.Panel.ACTION_WIFI else Settings.ACTION_WIFI_SETTINGS)) }; return false }
+                  val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER) && !lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) { blockDialog("Включи Геолокацию", "Нужна для связи без интернета.") { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }; return false }
+                  if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) { blockDialog("Разреши установку", "Разреши установку игр.") { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }; return false }
+                  return true
+              }
+
+              private fun blockDialog(t: String, m: String, act: () -> Unit) { AlertDialog.Builder(this).setTitle(t).setMessage(m).setCancelable(false).setPositiveButton("Включить") { _, _ -> act() }.show() }
+                        private fun startReceive() {
+                  if (!checkAll()) return
+                  stopNet(); appListView.visibility = View.GONE; statusText.text = "Запуск..."
+                  val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                  wm.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+                      override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
+                          hotspotReservation = res
+                          val data = "${res.wifiConfiguration?.SSID}|${res.wifiConfiguration?.preSharedKey}|8989"
+                          qrImageView.setImageBitmap(BarcodeEncoder().encodeBitmap(data, BarcodeFormat.QR_CODE, 620, 620))
+                          qrImageView.visibility = View.VISIBLE; statusText.text = "Покажи QR другу"
+                          scope.launch(Dispatchers.IO) {
+                              try {
+                                  serverSocket = ServerSocket(8989)
+                                  val client = serverSocket!!.accept().apply { receiveBufferSize = 262144 }
+                                  withContext(Dispatchers.Main) { statusText.text = "Приём..."; progressBar.visibility = View.VISIBLE }
+                                  val dis = DataInputStream(BufferedInputStream(client.getInputStream(), 262144))
+                                  val name = dis.readUTF(); val size = dis.readLong()
+                                  val out = File(cacheDir, name)
+                                  val fos = BufferedOutputStream(FileOutputStream(out), 262144)
+                                  val buf = ByteArray(262144); var tot = 0L; var r: Int
+                                  while (tot < size) { r = dis.read(buf); if (r == -1) break; fos.write(buf, 0, r); tot += r; val p = ((tot * 100) / size).toInt(); withContext(Dispatchers.Main) { progressBar.progress = p } }
+                                  fos.flush(); fos.close(); client.close(); serverSocket?.close()
+                                  withContext(Dispatchers.Main) {
+                                      qrImageView.visibility = View.GONE; progressBar.visibility = View.GONE; statusText.text = "Установка..."
+                                      val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.provider", out)
+                                      startActivity(Intent(Intent.ACTION_VIEW).apply { setDataAndType(uri, "application/vnd.android.package-archive"); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK) })
+                                  }
+                              } catch (e: Exception) { withContext(Dispatchers.Main) { statusText.text = "Ошибка: ${e.message}" } }
+                          }
+                      }
+                      override fun onFailed(reason: Int) { statusText.text = "Выключи обычный режим модема ($reason)" }
+                  }, null)
+              }
+
+              private fun showApps() {
+                  if (!checkAll()) return
+                  stopNet(); qrImageView.visibility = View.GONE; statusText.text = "Список игр..."
+                  scope.launch(Dispatchers.IO) {
+                      val pm = packageManager
+                      val apps = pm.getInstalledApplications(0).filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 && it.packageName != packageName }.sortedBy { pm.getApplicationLabel(it).toString().lowercase() }
+                      val names = apps.map { "${pm.getApplicationLabel(it)} (${File(it.sourceDir).length() / 1048576} МБ)" }
+                      withContext(Dispatchers.Main) {
+                          statusText.text = "Выбери игру:"; appListView.visibility = View.VISIBLE
+                          appListView.adapter = object : ArrayAdapter<String>(this@MainActivity, android.R.layout.simple_list_item_1, names) {
+                              override fun getView(pos: Int, cv: View?, p: ViewGroup): View = (super.getView(pos, cv, p) as TextView).apply { setTextColor(Color.WHITE); setPadding(24, 28, 24, 28) }
+                          }
+                          appListView.setOnItemClickListener { _, _, pos, _ ->
+                              selectedApkFile = File(apps[pos].sourceDir); selectedAppName = "${pm.getApplicationLabel(apps[pos])}.apk".replace(" ", "_")
+                              qrLauncher.launch(ScanOptions().apply { setPrompt("Наведи на QR"); setOrientationLocked(true) })
+                          }
+                      }
+                  }
+              }
+
+              private fun connectAndSend(qr: String) {
+                  val p = qr.split("|"); if (p.size < 3) return
+                  val file = selectedApkFile ?: return
+                  appListView.visibility = View.GONE; statusText.text = "Подключение..."
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      val req = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).setNetworkSpecifier(WifiNetworkSpecifier.Builder().setSsid(p[0]).setWpa2Passphrase(p[1]).build()).build()
+                      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                      cm.requestNetwork(req, object : ConnectivityManager.NetworkCallback() {
+                          override fun onAvailable(net: Network) {
+                              cm.bindProcessToNetwork(net)
+                              scope.launch(Dispatchers.IO) {
+                                  try {
+                                      delay(600)
+                                      val s = Socket().apply { sendBufferSize = 262144; connect(InetSocketAddress("192.168.43.1", p[2].toInt()), 5000) }
+                                      withContext(Dispatchers.Main) { statusText.text = "Отправка..."; progressBar.visibility = View.VISIBLE }
+                                      val dos = DataOutputStream(BufferedOutputStream(s.getOutputStream(), 262144))
+                                      val size = file.length(); dos.writeUTF(selectedAppName); dos.writeLong(size)
+                                      val fis = BufferedInputStream(FileInputStream(file), 262144)
+                                      val buf = ByteArray(262144); var tot = 0L; var r: Int
+                                      while (fis.read(buf).also { r = it } != -1) { dos.write(buf, 0, r); tot += r; val pct = ((tot * 100) / size).toInt(); withContext(Dispatchers.Main) { progressBar.progress = pct } }
+                                      dos.flush(); fis.close(); s.close()
+                                      withContext(Dispatchers.Main) { progressBar.visibility = View.GONE; statusText.text = "Готово!" }
+                                  } catch (e: Exception) { withContext(Dispatchers.Main) { statusText.text = "Ошибка: ${e.message}" } }
+                              }
+                          }
+                      })
+                  }
+              }
+
+              private fun stopNet() { try { hotspotReservation?.close(); serverSocket?.close() } catch (_: Exception) {} }
+              override fun onDestroy() { super.onDestroy(); stopNet(); scope.cancel() }
+          }"""
+          open("app/src/main/java/com/flashdrop/app/MainActivity.kt", "w").write(code)
+          '
+      - name: Init Gradle
+        run: gradle wrapper --gradle-version 8.5
+      - name: Build APK
+        run: chmod +x gradlew && ./gradlew assembleDebug
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlashDrop-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
